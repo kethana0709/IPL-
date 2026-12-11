@@ -9,7 +9,14 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 from PIL import Image
-from scipy.ndimage import binary_dilation, gaussian_filter
+from scipy.ndimage import (
+    binary_closing,
+    binary_fill_holes,
+    binary_opening,
+    gaussian_filter,
+    label,
+    uniform_filter,
+)
 import joblib
 from flask import Flask, request, jsonify, render_template
 
@@ -42,67 +49,150 @@ except Exception as e:
     digester_model = None
 
 
+def _filter_small_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
+    """Removes connected components smaller than min_pixels to suppress isolated noise."""
+    labeled, num_features = label(mask)
+    if num_features == 0:
+        return np.zeros_like(mask, dtype=bool)
+    counts = np.bincount(labeled.ravel())
+    keep = counts >= min_pixels
+    keep[0] = False
+    return keep[labeled]
+
+
 def analyze_weed_image(pil_img: Image.Image) -> dict:
     """
     Analyzes an aerial/drone image with strict Water-Body Region Segmentation:
-    1. Segments open water & the water basin, filtering out sky, clouds, roofs,
-       bare soil, concrete, and terrestrial trees/vegetation.
-    2. Detects aquatic weed mats (water hyacinth / algae) strictly INSIDE the water body.
-    3. Calculates Weed Surface Coverage % = (Aquatic Weed Pixels / Total Water Body Pixels) * 100.
+    1. Segments open water (clear blue, green algae-rich, and brownish/murky water)
+       using HSV/RGB thresholds and local texture smoothness, filtering out sky,
+       dry soil/roofs, and high-texture/dark-shadowed tree canopies on outer borders.
+    2. Treats green vegetation enclosed inside or bridged by the water basin
+       (floating aquatic weeds/hyacinth) as Aquatic Weed rather than land foliage.
+    3. Calculates Water Basin pixels = open water + enclosed floating weed area,
+       and Weed Surface Coverage % = (Aquatic Weed Pixels / Water Basin Pixels) * 100.
     4. Renders an annotated mask overlay highlighting water body boundary and aquatic weeds.
     """
     max_dim = 960
     pil_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     img_rgb = pil_img.convert("RGB")
+    img_hsv = np.asarray(pil_img.convert("HSV"), dtype=np.float32)
     arr = np.asarray(img_rgb, dtype=np.float32)
 
     r = arr[:, :, 0]
     g = arr[:, :, 1]
     b = arr[:, :, 2]
 
-    # 1. Non-water exclusion masks
-    # Sky/Clouds: extremely high luminance in all three channels
-    sky_mask = (r > 205) & (g > 205) & (b > 205)
-    # Dry soil / sandy banks / red clay / roofs (red dominance)
-    soil_mask = (r > g * 1.08) & (r > b * 1.10) & (r > 70)
+    # HSV channels normalized to degrees [0, 360] and [0, 1]
+    h_deg = img_hsv[:, :, 0] * (360.0 / 255.0)
+    s = img_hsv[:, :, 1] / 255.0
+    v = img_hsv[:, :, 2] / 255.0
 
-    # 2. Green vegetation index (Excess Green: ExG = 2*G - R - B)
+    # Normalized Excess Green & local luminance texture (smooth water vs rough tree canopy)
+    rgb_sum = r + g + b + 1e-5
     exg = 2.0 * g - r - b
-    green_mask = (exg > 15.0) & (g > r * 0.95) & (g > b * 0.95)
+    exg_norm = exg / rgb_sum
 
-    # 3. Open water detection
-    # Open water: dark/absorbing in red, non-sky, non-soil, non-green
-    open_water_raw = (
-        (b >= r * 0.86) &
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    mean_lum = uniform_filter(lum, size=9)
+    mean_sq_lum = uniform_filter(lum * lum, size=9)
+    local_std = np.sqrt(np.maximum(0.0, mean_sq_lum - mean_lum * mean_lum))
+
+    # 1. Non-water exclusion masks
+    # Sky/Clouds/Glare: high brightness or desaturated highlights
+    sky_mask = ((r > 205) & (g > 205) & (b > 205)) | ((v > 0.86) & (s < 0.15))
+    # Dry red soil / sandy banks / red clay / roofs (strong red dominance, sparing murky water)
+    soil_mask = (r > g * 1.18) & (r > b * 1.25) & (r > 75)
+    # Dark-shadowed land/canopy crevices (keeps dark blue/cyan deep water where B > R)
+    dark_shadow_mask = (v < 0.12) | ((lum < 40.0) & (b <= r * 1.05))
+
+    # 2. Broadened open-water detection: clear blue, green algae-rich, and brownish/murky water
+    clear_water = (
+        (b >= r * 0.95) &
+        (g >= r * 0.85) &
+        (h_deg >= 145.0) & (h_deg <= 255.0) &
+        (s >= 0.07) &
+        (v >= 0.08) & (v <= 0.86)
+    )
+    # Smooth green/olive algae-rich open water (low canopy texture, moderate greenness)
+    algae_water = (
+        (local_std < 12.0) &
+        (g >= r * 0.92) &
+        (b >= r * 0.65) &
+        (h_deg >= 65.0) & (h_deg <= 175.0) &
+        (s >= 0.08) & (s <= 0.40) &
+        (v >= 0.12) & (v <= 0.62) &
+        (exg_norm <= 0.26)
+    )
+    # Smooth brownish/murky sediment-laden water (low texture, non-gray, non-bright-soil)
+    murky_water = (
+        (local_std < 12.0) &
+        (r <= g * 1.18) &
+        (r <= b * 1.50) &
+        (b >= r * 0.58) &
         (g >= r * 0.82) &
+        (s >= 0.08) & (s <= 0.42) &
+        (v >= 0.12) & (v <= 0.65) &
+        (exg_norm <= 0.16)
+    )
+    open_water_raw = (
+        (clear_water | algae_water | murky_water) &
         (~sky_mask) &
         (~soil_mask) &
-        (~green_mask) &
-        (r + g + b < 580)
+        (~dark_shadow_mask)
     )
-    # Smooth water seed to remove noise
-    water_seed = gaussian_filter(open_water_raw.astype(float), sigma=2.0) > 0.40
 
-    # 4. Water basin delineation:
-    # Aquatic weeds float inside or directly border the water basin.
-    # Dilation connects open water across floating weed mats into a unified water body zone.
-    struct = np.ones((25, 25), dtype=bool)
-    expanded_water = binary_dilation(water_seed, structure=struct, iterations=2)
-    water_basin = expanded_water | water_seed
+    # 3. Vegetation / floating hyacinth / algae bloom candidate mask (excluding open water)
+    green_mask = (
+        (exg > 28.0) &
+        (exg_norm > 0.14) &
+        (g > r * 1.06) &
+        (g > b * 1.06) &
+        (h_deg >= 58.0) & (h_deg <= 168.0) &
+        (s >= 0.22) &
+        (v >= 0.14) &
+        (~sky_mask) &
+        (~soil_mask) &
+        (~dark_shadow_mask) &
+        (~open_water_raw)
+    )
 
-    # 5. Aquatic weeds = green vegetation strictly within the water body zone
-    aquatic_weeds = green_mask & water_basin
+    # Smooth water mask, strip isolated noise, and drop tiny land/shadow specks
+    water_smooth = gaussian_filter(open_water_raw.astype(float), sigma=1.5) > 0.42
+    water_opened = binary_opening(water_smooth, structure=np.ones((5, 5), dtype=bool))
+
+    total_image_pixels = int(arr.shape[0] * arr.shape[1])
+    min_water_pixels = max(200, int(0.005 * total_image_pixels))
+    water_seed = _filter_small_components(water_opened, min_water_pixels)
+
+    # 4. Water basin delineation without outward land spillover:
+    # Closing + hole filling encloses floating weed mats inside the water body
+    # while leaving high-texture outer-border tree canopies/land banks outside
+    if np.any(water_seed):
+        radius = max(12, min(28, int(min(arr.shape[0], arr.shape[1]) * 0.035)))
+        yy, xx = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+        disk_struct = (xx * xx + yy * yy) <= (radius * radius)
+        water_closed = binary_closing(water_seed, structure=disk_struct)
+        water_basin = binary_fill_holes(water_closed) | water_seed
+    else:
+        water_basin = np.zeros_like(water_seed, dtype=bool)
+
+    # 5. Aquatic weeds = green vegetation enclosed/bridged inside the water basin
+    aquatic_raw = green_mask & water_basin
+    aquatic_opened = binary_opening(aquatic_raw, structure=np.ones((3, 3), dtype=bool))
+    min_weed_pixels = max(25, int(0.0002 * total_image_pixels))
+    aquatic_weeds = _filter_small_components(aquatic_opened, min_weed_pixels)
+
+    # Water Basin includes both open water and floating aquatic weed area inside it
     total_water_pixels = int(np.count_nonzero(water_seed | aquatic_weeds))
     weed_pixels = int(np.count_nonzero(aquatic_weeds))
     filtered_land_veg_pixels = int(np.count_nonzero(green_mask & ~water_basin))
 
-    # Weed Surface Coverage % strictly relative to total water-body surface
+    # Net Water Weed Coverage % strictly relative to total water-body surface
     if total_water_pixels > 0:
         coverage_pct = round(float((weed_pixels / total_water_pixels) * 100.0), 2)
     else:
-        # Fallback if no distinct water body is identified
-        coverage_pct = round(float((weed_pixels / max(1, weed_mask.size)) * 100.0), 2)
-        total_water_pixels = weed_mask.size
+        coverage_pct = 0.0
+        weed_pixels = 0
 
     # 6. Create visual overlay
     # Tint detected water body in subtle cyan/blue and aquatic weeds in bright neon green
@@ -134,7 +224,7 @@ def analyze_weed_image(pil_img: Image.Image) -> dict:
         "weed_pixels": weed_pixels,
         "total_water_pixels": total_water_pixels,
         "filtered_land_veg_pixels": filtered_land_veg_pixels,
-        "total_image_pixels": int(arr.shape[0] * arr.shape[1]),
+        "total_image_pixels": total_image_pixels,
         "overlay_base64": overlay_b64,
         "image_width": pil_img.width,
         "image_height": pil_img.height
