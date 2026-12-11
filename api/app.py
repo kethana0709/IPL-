@@ -9,7 +9,14 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 from PIL import Image
-from scipy.ndimage import binary_closing, binary_fill_holes, binary_opening, gaussian_filter, label
+from scipy.ndimage import (
+    binary_closing,
+    binary_fill_holes,
+    binary_opening,
+    gaussian_filter,
+    label,
+    uniform_filter,
+)
 import joblib
 from flask import Flask, request, jsonify, render_template
 
@@ -56,12 +63,14 @@ def _filter_small_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
 def analyze_weed_image(pil_img: Image.Image) -> dict:
     """
     Analyzes an aerial/drone image with strict Water-Body Region Segmentation:
-    1. Segments open water & the water basin using spectral ratios (pseudo-NDWI) and HSV
-       thresholds, filtering out sky, clouds, roofs, bare soil, shadows, and terrestrial foliage.
-    2. Detects aquatic weed mats (water hyacinth / algae) strictly INSIDE the water body.
-    3. Applies morphological filtering and area thresholding to suppress land false positives.
-    4. Calculates Weed Surface Coverage % = (Aquatic Weed Pixels / Total Water Body Pixels) * 100.
-    5. Renders an annotated mask overlay highlighting water body boundary and aquatic weeds.
+    1. Segments open water (clear blue, green algae-rich, and brownish/murky water)
+       using HSV/RGB thresholds and local texture smoothness, filtering out sky,
+       dry soil/roofs, and high-texture/dark-shadowed tree canopies on outer borders.
+    2. Treats green vegetation enclosed inside or bridged by the water basin
+       (floating aquatic weeds/hyacinth) as Aquatic Weed rather than land foliage.
+    3. Calculates Water Basin pixels = open water + enclosed floating weed area,
+       and Weed Surface Coverage % = (Aquatic Weed Pixels / Water Basin Pixels) * 100.
+    4. Renders an annotated mask overlay highlighting water body boundary and aquatic weeds.
     """
     max_dim = 960
     pil_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
@@ -78,56 +87,77 @@ def analyze_weed_image(pil_img: Image.Image) -> dict:
     s = img_hsv[:, :, 1] / 255.0
     v = img_hsv[:, :, 2] / 255.0
 
-    # Normalized spectral indices (pseudo-NDWI & illumination-invariant Excess Green)
+    # Normalized Excess Green & local luminance texture (smooth water vs rough tree canopy)
     rgb_sum = r + g + b + 1e-5
-    ndwi_br = (b - r) / (b + r + 1e-5)
-    ndwi_gr = (g - r) / (g + r + 1e-5)
     exg = 2.0 * g - r - b
     exg_norm = exg / rgb_sum
 
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    mean_lum = uniform_filter(lum, size=9)
+    mean_sq_lum = uniform_filter(lum * lum, size=9)
+    local_std = np.sqrt(np.maximum(0.0, mean_sq_lum - mean_lum * mean_lum))
+
     # 1. Non-water exclusion masks
     # Sky/Clouds/Glare: high brightness or desaturated highlights
-    sky_mask = ((r > 205) & (g > 205) & (b > 205)) | ((v > 0.85) & (s < 0.15))
-    # Dry soil / sandy banks / red clay / roofs (red dominance)
-    soil_mask = (r > g * 1.06) & (r > b * 1.08) & (r > 60)
+    sky_mask = ((r > 205) & (g > 205) & (b > 205)) | ((v > 0.86) & (s < 0.15))
+    # Dry red soil / sandy banks / red clay / roofs (strong red dominance, sparing murky water)
+    soil_mask = (r > g * 1.18) & (r > b * 1.25) & (r > 75)
+    # Dark-shadowed land/canopy crevices (keeps dark blue/cyan deep water where B > R)
+    dark_shadow_mask = (v < 0.12) | ((lum < 40.0) & (b <= r * 1.05))
 
-    # 2. Raised-confidence vegetation / algae candidate mask
-    # Requires strong green dominance, normalized ExG, and valid green-cyan HSV bounds
+    # 2. Broadened open-water detection: clear blue, green algae-rich, and brownish/murky water
+    clear_water = (
+        (b >= r * 0.95) &
+        (g >= r * 0.85) &
+        (h_deg >= 145.0) & (h_deg <= 255.0) &
+        (s >= 0.07) &
+        (v >= 0.08) & (v <= 0.86)
+    )
+    # Smooth green/olive algae-rich open water (low canopy texture, moderate greenness)
+    algae_water = (
+        (local_std < 12.0) &
+        (g >= r * 0.92) &
+        (b >= r * 0.65) &
+        (h_deg >= 65.0) & (h_deg <= 175.0) &
+        (s >= 0.08) & (s <= 0.40) &
+        (v >= 0.12) & (v <= 0.62) &
+        (exg_norm <= 0.26)
+    )
+    # Smooth brownish/murky sediment-laden water (low texture, non-gray, non-bright-soil)
+    murky_water = (
+        (local_std < 12.0) &
+        (r <= g * 1.18) &
+        (r <= b * 1.50) &
+        (b >= r * 0.58) &
+        (g >= r * 0.82) &
+        (s >= 0.08) & (s <= 0.42) &
+        (v >= 0.12) & (v <= 0.65) &
+        (exg_norm <= 0.16)
+    )
+    open_water_raw = (
+        (clear_water | algae_water | murky_water) &
+        (~sky_mask) &
+        (~soil_mask) &
+        (~dark_shadow_mask)
+    )
+
+    # 3. Vegetation / floating hyacinth / algae bloom candidate mask (excluding open water)
     green_mask = (
-        (exg > 24.0) &
-        (exg_norm > 0.08) &
-        (g > r * 1.05) &
-        (g > b * 1.05) &
-        (h_deg >= 62.0) & (h_deg <= 165.0) &
-        (s >= 0.16) &
+        (exg > 28.0) &
+        (exg_norm > 0.14) &
+        (g > r * 1.06) &
+        (g > b * 1.06) &
+        (h_deg >= 58.0) & (h_deg <= 168.0) &
+        (s >= 0.22) &
         (v >= 0.14) &
         (~sky_mask) &
-        (~soil_mask)
+        (~soil_mask) &
+        (~dark_shadow_mask) &
+        (~open_water_raw)
     )
 
-    # 3. Strict water-body masking (pseudo-NDWI + blue-green ratio + HSV)
-    # Rejects dark forest shadows, gray asphalt/concrete, and terrestrial grass/trees
-    clear_water = (
-        (b > r * 1.04) &
-        (ndwi_br > 0.02) &
-        (h_deg >= 150.0) & (h_deg <= 255.0) &
-        (s >= 0.08) &
-        (v >= 0.08) & (v <= 0.85)
-    )
-    turbid_water = (
-        (b > r * 1.10) &
-        (g >= r * 1.05) &
-        (b >= g * 0.78) &
-        (ndwi_br > 0.05) &
-        (ndwi_gr > 0.03) &
-        (h_deg >= 145.0) & (h_deg <= 190.0) &
-        (s >= 0.10) &
-        (v >= 0.08) & (v <= 0.75)
-    )
-    open_water_raw = (clear_water | turbid_water) & (~sky_mask) & (~soil_mask) & (~green_mask)
-
-    # Smooth water probability, open to strip isolated noise, and drop tiny shadow specks
-    water_smooth = gaussian_filter(open_water_raw.astype(float), sigma=1.5) > 0.45
+    # Smooth water mask, strip isolated noise, and drop tiny land/shadow specks
+    water_smooth = gaussian_filter(open_water_raw.astype(float), sigma=1.5) > 0.42
     water_opened = binary_opening(water_smooth, structure=np.ones((5, 5), dtype=bool))
 
     total_image_pixels = int(arr.shape[0] * arr.shape[1])
@@ -135,9 +165,10 @@ def analyze_weed_image(pil_img: Image.Image) -> dict:
     water_seed = _filter_small_components(water_opened, min_water_pixels)
 
     # 4. Water basin delineation without outward land spillover:
-    # Closing + hole filling bridges floating weed mats inside the basin without dilating onto banks
+    # Closing + hole filling encloses floating weed mats inside the water body
+    # while leaving high-texture outer-border tree canopies/land banks outside
     if np.any(water_seed):
-        radius = max(8, min(16, int(min(arr.shape[0], arr.shape[1]) * 0.02)))
+        radius = max(12, min(28, int(min(arr.shape[0], arr.shape[1]) * 0.035)))
         yy, xx = np.ogrid[-radius:radius + 1, -radius:radius + 1]
         disk_struct = (xx * xx + yy * yy) <= (radius * radius)
         water_closed = binary_closing(water_seed, structure=disk_struct)
@@ -145,21 +176,21 @@ def analyze_weed_image(pil_img: Image.Image) -> dict:
     else:
         water_basin = np.zeros_like(water_seed, dtype=bool)
 
-    # 5. Aquatic weeds restricted strictly to water_basin + morphological noise filtering
+    # 5. Aquatic weeds = green vegetation enclosed/bridged inside the water basin
     aquatic_raw = green_mask & water_basin
     aquatic_opened = binary_opening(aquatic_raw, structure=np.ones((3, 3), dtype=bool))
     min_weed_pixels = max(25, int(0.0002 * total_image_pixels))
     aquatic_weeds = _filter_small_components(aquatic_opened, min_weed_pixels)
 
+    # Water Basin includes both open water and floating aquatic weed area inside it
     total_water_pixels = int(np.count_nonzero(water_seed | aquatic_weeds))
     weed_pixels = int(np.count_nonzero(aquatic_weeds))
     filtered_land_veg_pixels = int(np.count_nonzero(green_mask & ~water_basin))
 
-    # Weed Surface Coverage % strictly relative to total water-body surface
+    # Net Water Weed Coverage % strictly relative to total water-body surface
     if total_water_pixels > 0:
         coverage_pct = round(float((weed_pixels / total_water_pixels) * 100.0), 2)
     else:
-        # No valid water body detected (e.g., terrestrial land/forest/grassland scene)
         coverage_pct = 0.0
         weed_pixels = 0
 
