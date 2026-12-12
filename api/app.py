@@ -12,6 +12,114 @@ from PIL import Image
 from scipy.ndimage import binary_dilation, gaussian_filter
 import joblib
 from flask import Flask, request, jsonify, render_template
+import os
+import re
+import smtplib
+import ssl
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from flask import Flask, request, jsonify
+
+# Add this route to your existing Flask `app` instance
+@app.route("/api/send-municipal-alert", methods=["POST"])
+def send_municipal_alert():
+    data = request.get_json(silent=True) or {}
+
+    recipient = (data.get("recipient_email") or os.getenv("DEFAULT_MUNICIPAL_EMAIL", "")).strip()
+    water_body = (data.get("water_body") or "Unnamed Water Body").strip()
+    notes = (data.get("notes") or "").strip()
+
+    if not recipient or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", recipient):
+        return jsonify({"ok": False, "error": "Please provide a valid municipal email address."}), 400
+
+    try:
+        coverage_pct = float(data.get("coverage_pct", 0))
+        baseline_pct = float(data.get("baseline_pct", 0))
+        biomass_kg = float(data.get("biomass_kg", 0))
+        digestion_days = int(data.get("digestion_days", 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid numeric survey metrics."}), 400
+
+    is_alert = coverage_pct > 15.0
+    severity = "ALERT (> 15% Threshold Exceeded)" if is_alert else "COMPLIANT (<= 15% Threshold)"
+    delta_pct = round(coverage_pct - baseline_pct, 2)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(os.getenv("SMTP_PORT", "465"))
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_password = os.getenv("SMTP_PASSWORD")
+
+    if not smtp_user or not smtp_password:
+        return jsonify({"ok": False, "error": "Email server credentials are not configured."}), 500
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[BioSight { 'ALERT' if is_alert else 'Report' }] {water_body} — {coverage_pct:.1f}% Aquatic Weed Coverage"
+    msg["From"] = f"BioSight Intelligence <{smtp_user}>"
+    msg["To"] = recipient
+
+    plain_body = f"""BIOSIGHT INTELLIGENCE — MUNICIPAL WATER-BODY REPORT
+============================================================
+Status:              {severity}
+Water Body / Site:   {water_body}
+Timestamp:           {timestamp}
+
+SURVEY & BIOGAS METRICS
+------------------------------------------------------------
+Detected Coverage:   {coverage_pct:.1f}%
+Baseline Coverage:   {baseline_pct:.1f}% (Change: {delta_pct:+.1f}%)
+Harvested Biomass:   {biomass_kg:.0f} kg
+Digestion Duration:  {digestion_days} days
+
+OPERATOR NOTES
+------------------------------------------------------------
+{notes if notes else "None provided."}
+
+Generated automatically by BioSight Environmental Intelligence.
+"""
+    msg.set_content(plain_body)
+
+    html_body = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 600px; color: #1e293b; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+      <div style="background: {'#b91c1c' if is_alert else '#0f766e'}; color: #ffffff; padding: 16px 20px;">
+        <h2 style="margin: 0; font-size: 18px;">BioSight Intelligence — Municipal Survey Report</h2>
+        <p style="margin: 4px 0 0; font-size: 13px; opacity: 0.9;">{severity}</p>
+      </div>
+      <div style="padding: 20px;">
+        <p style="margin-top: 0;"><strong>Site / Water Body:</strong> {water_body}<br>
+        <strong>Survey Time:</strong> {timestamp}</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+          <tr style="background: #f8fafc;">
+            <td style="padding: 10px; border: 1px solid #e2e8f0;"><strong>Detected Weed Coverage</strong></td>
+            <td style="padding: 10px; border: 1px solid #e2e8f0; font-weight: bold; color: {'#b91c1c' if is_alert else '#0f766e'};">{coverage_pct:.1f}%</td>
+          </tr>
+          <tr>
+            <td style="padding: 10px; border: 1px solid #e2e8f0;"><strong>Previous Baseline</strong></td>
+            <td style="padding: 10px; border: 1px solid #e2e8f0;">{baseline_pct:.1f}% ({delta_pct:+.1f}%)</td>
+          </tr>
+          <tr style="background: #f8fafc;">
+            <td style="padding: 10px; border: 1px solid #e2e8f0;"><strong>Estimated Harvested Biomass</strong></td>
+            <td style="padding: 10px; border: 1px solid #e2e8f0;">{biomass_kg:.0f} kg</td>
+          </tr>
+          <tr>
+            <td style="padding: 10px; border: 1px solid #e2e8f0;"><strong>Biogas Digestion Duration</strong></td>
+            <td style="padding: 10px; border: 1px solid #e2e8f0;">{digestion_days} days</td>
+          </tr>
+        </table>
+        {f'<p style="background: #f1f5f9; padding: 12px; border-radius: 6px; font-size: 13px;"><strong>Operator Notes:</strong><br>{notes}</p>' if notes else ''}
+      </div>
+    </div>
+    """
+    msg.add_alternative(html_body, subtype="html")
+
+    try:
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, context=context) as server:
+            server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return jsonify({"ok": True, "message": f"Report dispatched to {recipient}"}), 200
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Failed to send email: {str(exc)}"}), 500
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
